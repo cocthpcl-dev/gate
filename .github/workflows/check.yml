@@ -48,9 +48,19 @@ jobs:
           # Lists vary by region. Prefer relays listed at both ends, then use the checker's current public catalog.
           import requests
           def shortlist(nodes, Node):
-              response=requests.get(os.environ['CHECK_WORKER'], params={'sstp':'catalog'}, headers={'Authorization':'Bearer '+key}, timeout=25, allow_redirects=False)
-              if response.status_code!=200: sys.exit('Checker list unavailable')
-              catalog=response.json()['relays'][:150]
+              catalog=[]
+              for attempt in range(2):
+                  try:
+                      response=requests.get(os.environ['CHECK_WORKER'],params={'sstp':'catalog'},headers={'Authorization':'Bearer '+key},timeout=25,allow_redirects=False)
+                      if response.status_code==200:
+                          catalog=response.json().get('relays',[])[:150]
+                          if catalog: break
+                      if response.status_code==429: break
+                  except (requests.RequestException,ValueError):
+                      pass
+              if not catalog:
+                  print('Using the official runner list. The checker still verifies each relay.')
+                  return nodes
               known={n.host+':'+str(n.port):n for n in nodes}
               relays=[]
               for address in dict.fromkeys(sorted(catalog,key=lambda x:x not in known)):
@@ -58,7 +68,7 @@ jobs:
                   name,port=address.split(':')
                   if 1<=int(port)<=65535:
                       relays.append(known.get(address) or Node(name,int(port),'','Unknown','ZZ'))
-              if not relays: sys.exit('No public relays available')
+              if not relays: return nodes
               print('Public catalog count:',len(relays),'also in runner list:',len(set(catalog)&set(known)))
               return relays
           order='unique_nodes = prioritize(dedupe_nodes(sstp_nodes))'
