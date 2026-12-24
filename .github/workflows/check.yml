@@ -1,138 +1,71 @@
-name: VPN Gate Node Check
-
-# 模板仓库默认不自动运行；Fork 后如需定时更新，取消下方 schedule 两行的 # 注释即可。
-# 额度建议：Cloudflare Workers 免费日额 10 万次，设每 2~4 小时一次（如 '0 */2 * * *'），
-# 单次检测约消耗 150~200 次请求（全天仅占 ~2%）；仓库连续 60 天无提交会自动暂停定时任务。
-
+name: Refresh public VPN Gate list
 on:
-  # schedule:
-  #   - cron: '0 */2 * * *'
   workflow_dispatch:
-    inputs:
-      max_nodes:
-        description: '最多检测多少个节点（默认 150 保护 CF 免费额度，0 = 全部）'
-        required: false
-        default: '150'
-      concurrency:
-        description: '并发数（建议 16–24，过高易触发 Worker 限流）'
-        required: false
-        default: '20'
-      timeout:
-        description: '单节点检测超时（秒）'
-        required: false
-        default: '25'
-
+  schedule:
+    - cron: '23 */3 * * *'
 permissions:
   contents: read
-  pages: write
-  id-token: write
-
 concurrency:
-  group: gate-check
+  group: gate-personal
   cancel-in-progress: false
-
 jobs:
-  check:
+  collect:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 8
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Setup Python
-        uses: actions/setup-python@v7
+      - uses: actions/checkout@v7
         with:
-          python-version: '3.11'
-          cache: pip
-
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-
-      - name: Validate worker secret
+          persist-credentials: false
+      - name: Install HTTP client
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Refresh list from VPN Gate
         env:
-          DOMAIN: ${{ secrets.DOMAIN }}
+          CHECK_CONFIG: ${{ secrets.CHECK_CONFIG }}
+          CHECK_CONCURRENCY: '3'
+          MAX_CHECK_NODES: '24'
+          CHECK_RETRIES: '0'
+          CHECK_TIMEOUT: '30'
+          CHECK_DEADLINE: '330'
+          VPNGATE_API: https://www.vpngate.net/api/iphone/
+          VPNGATE_MIRROR: ''
+          VPNGATE_EXTRA_MIRRORS: ''
+          MERGE_MIRROR: 'false'
+          PROBE_EDGES: 'false'
+          EDGE_HOSTS: 'localhost.invalid:443'
+          EDGE_PER_NODE: '1'
         run: |
-          if [ -z "${DOMAIN}" ]; then
-            echo "::error::未配置检测地址。请在仓库 Settings → Secrets and variables → Actions 中新增 Secret：DOMAIN（只填 Worker 的 host，例如 abc.workers.dev）"
-            exit 1
-          fi
-          echo "检测域名已配置：${DOMAIN}"
-
-      - name: Run pipeline
-        env:
-          CHECK_WORKER: "https://${{ secrets.DOMAIN }}/check?sstp=vpn:vpn@"
-          CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '20' }}
-          CHECK_TIMEOUT: ${{ github.event.inputs.timeout || '25' }}
-          MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '150' }}
-          CHECK_RETRIES: '1'
-          EDGE_PER_NODE: '3'
-          MIN_SUCCESS_RATIO: '0'
-        run: python vpngate.py
-
-      - name: Ensure GitHub Pages is enabled
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -u
-          api="https://api.github.com/repos/${GITHUB_REPOSITORY}/pages"
-          auth=(-H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json")
-
-          status=$(curl -sS -o /tmp/pages.json -w '%{http_code}' "${auth[@]}" "${api}")
-          echo "GET ${api} -> ${status}"
-
-          if [ "${status}" = "200" ]; then
-            echo "GitHub Pages 已启用"
-            exit 0
-          fi
-
-          if [ "${status}" = "404" ]; then
-            # 创建站点必须用 POST，且 workflow 构建类型不接受 source 字段
-            create=$(curl -sS -o /tmp/pages-create.json -w '%{http_code}' -X POST \
-              "${auth[@]}" -H "Content-Type: application/json" \
-              -d '{"build_type":"workflow"}' "${api}")
-            echo "POST ${api} -> ${create}"
-            case "${create}" in
-              201|204|409)
-                echo "GitHub Pages 已启用（或已存在），等待生效"
-                sleep 10
-                exit 0
-                ;;
-              *)
-                echo "::error::自动启用 Pages 失败（HTTP ${create}）。请打开仓库 Settings → Pages，把 Source 选为 GitHub Actions，然后重新运行本工作流。"
-                cat /tmp/pages-create.json 2>/dev/null || true
-                exit 1
-                ;;
-            esac
-          fi
-
-          echo "::error::查询 Pages 状态失败（HTTP ${status}），请检查仓库 Pages 设置或工作流权限。"
-          cat /tmp/pages.json 2>/dev/null || true
-          exit 1
-
-      - name: Setup Pages
-        uses: actions/configure-pages@v6
-
-      - name: Upload artifact
-        uses: actions/upload-pages-artifact@v5
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib, os, re, sys
+          f=Path('vpngate.py')
+          source=f.read_text(encoding='utf-8')
+          assert hashlib.sha256(source.encode()).hexdigest()=='6585480d37818101d33840f26e4d7f0352eac9e16e5059ab6eaa0fb9b16e6c48'
+          host,sep,key=os.environ.pop('CHECK_CONFIG').partition('|')
+          if not sep or not re.fullmatch(r'[a-z0-9-]+[.]pages[.]dev',host) or not re.fullmatch(r'[0-9a-f]{64}',key): sys.exit('Missing checker configuration')
+          for item in (host,key): print('::add-mask::'+item,flush=True)
+          os.environ['CHECK_WORKER']='https://'+host+'/check'
+          old='response = session.get(url, timeout=timeout)'
+          new='response = session.get(url, timeout=timeout, headers={"Authorization":"Bearer "+check_token}, allow_redirects=False)'
+          assert source.count(old)==1
+          exec(compile(source.replace(old,new),str(f),'exec'),{'__name__':'__main__','__file__':str(f.resolve()),'check_token':key})
+          PY
+          mkdir -p publish
+          test -s public/nodes.txt
+          cp public/nodes.txt publish/nodes.txt
+      - uses: actions/upload-pages-artifact@v5
         with:
-          path: public
-
-  deploy:
-    needs: check
+          path: publish
+  publish:
+    needs: collect
+    permissions:
+      pages: write
+      id-token: write
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.push.outputs.page_url }}
     steps:
-      - name: Wait for artifact propagation
-        run: sleep 5
-
-      - name: Deploy to GitHub Pages
-        id: deployment
+      - id: push
         uses: actions/deploy-pages@v5
-
-      - name: Show site URL
-        run: |
-          echo "订阅地址：https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/nodes.txt"
-          echo "仪表盘：  https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/"
