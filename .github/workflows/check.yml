@@ -45,10 +45,29 @@ jobs:
           if not sep or not re.fullmatch(r'[a-z0-9-]+[.]pages[.]dev',host) or not re.fullmatch(r'[0-9a-f]{64}',key): sys.exit('Missing checker configuration')
           for item in (host,key): print('::add-mask::'+item,flush=True)
           os.environ['CHECK_WORKER']='https://'+host+'/check'
+          # Lists vary by region. Prefer relays listed at both ends, then use the checker's current public catalog.
+          import requests
+          def shortlist(nodes, Node):
+              response=requests.get(os.environ['CHECK_WORKER'], params={'sstp':'catalog'}, headers={'Authorization':'Bearer '+key}, timeout=25, allow_redirects=False)
+              if response.status_code!=200: sys.exit('Checker list unavailable')
+              catalog=response.json()['relays'][:150]
+              known={n.host+':'+str(n.port):n for n in nodes}
+              relays=[]
+              for address in dict.fromkeys(sorted(catalog,key=lambda x:x not in known)):
+                  if not re.fullmatch(r'[a-z0-9-]{1,63}[.]opengw[.]net:[0-9]{1,5}',address): continue
+                  name,port=address.split(':')
+                  if 1<=int(port)<=65535:
+                      relays.append(known.get(address) or Node(name,int(port),'','Unknown','ZZ'))
+              if not relays: sys.exit('No public relays available')
+              print('Public catalog count:',len(relays),'also in runner list:',len(set(catalog)&set(known)))
+              return relays
+          order='unique_nodes = prioritize(dedupe_nodes(sstp_nodes))'
+          assert source.count(order)==1
+          source=source.replace(order,'unique_nodes = shortlist(dedupe_nodes(sstp_nodes), Node)')
           old='response = session.get(url, timeout=timeout)'
           new='response = session.get(url, timeout=timeout, headers={"Authorization":"Bearer "+check_token}, allow_redirects=False)'
           assert source.count(old)==1
-          exec(compile(source.replace(old,new),str(f),'exec'),{'__name__':'__main__','__file__':str(f.resolve()),'check_token':key})
+          exec(compile(source.replace(old,new),str(f),'exec'),{'__name__':'__main__','__file__':str(f.resolve()),'check_token':key,'shortlist':shortlist})
           PY
           mkdir -p publish
           test -s public/nodes.txt
